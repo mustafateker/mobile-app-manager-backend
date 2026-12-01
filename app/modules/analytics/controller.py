@@ -5,8 +5,12 @@ from fastapi import APIRouter, Query, Request
 from app.modules.analytics.dto import (
     AnalyticsOverviewDto,
     DeleteTrinkowUserDto,
+    KocumBenimAnalyticsOverviewDto,
+    KocumBenimConfigDto,
+    KocumBenimUsersListDto,
     PostHogConfigDto,
     TrinkowUsersListDto,
+    UpdateKocumBenimConfigDto,
     UpdatePostHogConfigDto,
     UpdateTrinkowUserStatusDto,
 )
@@ -69,3 +73,45 @@ async def delete_trinkow_user(
     service = request.app.state.trinkow_admin_service
     return await service.delete_user(user_id=user_id, admin_password=payload.admin_password)
 
+
+# ==============================================================================
+# KOÇUM BENİM ANALİTİK & KULLANICI UÇ NOKTALARI
+# ==============================================================================
+
+
+@router.get("/kocum-benim", response_model=KocumBenimAnalyticsOverviewDto)
+async def get_kocum_benim_analytics(
+    request: Request,
+    time_range: str = Query(default="7d", pattern="^(24h|7d|30d)$"),
+) -> KocumBenimAnalyticsOverviewDto:
+    service = request.app.state.kocum_benim_analytics_service
+    return await service.get_overview(time_range=time_range)
+
+
+@router.get("/kocum-benim/config", response_model=KocumBenimConfigDto)
+async def get_kocum_benim_config(request: Request) -> KocumBenimConfigDto:
+    service = request.app.state.kocum_benim_analytics_service
+    return service.config_status()
+
+
+@router.post("/kocum-benim/config", response_model=KocumBenimConfigDto)
+async def update_kocum_benim_config(
+    payload: UpdateKocumBenimConfigDto, request: Request
+) -> KocumBenimConfigDto:
+    service = request.app.state.kocum_benim_analytics_service
+    return service.update_config(payload)
+
+
+@router.get("/kocum-benim/users", response_model=KocumBenimUsersListDto)
+async def get_kocum_benim_users(
+    request: Request,
+    q: str | None = Query(default=None),
+    filter: str | None = Query(
+        default=None,
+        pattern="^(all|today|active_7d|premium|onboarding_done|onboarding_pending|with_coach|teachers)?$",
+    ),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=20, ge=1, le=100),
+) -> KocumBenimUsersListDto:
+    service = request.app.state.kocum_benim_analytics_service
+    return await service.list_users(search=q, filter_type=filter, page=page, limit=limit)

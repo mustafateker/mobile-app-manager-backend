@@ -24,6 +24,7 @@ from app.modules.dashboard.service import DashboardService
 from app.modules.maps.controller import router as maps_router
 from app.modules.maps.service import MapsService, MapsServiceError
 from app.modules.analytics.controller import router as analytics_router
+from app.modules.analytics.kocum_benim_service import KocumBenimAnalyticsService
 from app.modules.analytics.service import AnalyticsService
 from app.modules.analytics.trinkow_admin_service import (
     TrinkowAdminAuthError,
@@ -48,6 +49,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         config.trinkow_admin_token,
         config.admin_password,
     )
+    kocumbenim_analytics_service = KocumBenimAnalyticsService(
+        database=database,
+        posthog_host=str(config.kocumbenim_posthog_host),
+        posthog_project_id=config.kocumbenim_posthog_project_id,
+        posthog_personal_api_key=config.kocumbenim_posthog_personal_api_key,
+        mongodb_uri=config.kocumbenim_mongodb_uri,
+        mongodb_db=config.kocumbenim_mongodb_db,
+        revenuecat_secret_key=config.kocumbenim_revenuecat_secret_key,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -62,6 +72,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.maps_service = maps_service
     app.state.analytics_service = analytics_service
     app.state.trinkow_admin_service = trinkow_admin_service
+    app.state.kocum_benim_analytics_service = kocumbenim_analytics_service
     app.state.auth_service = AuthService(config)
     app.state.login_rate_limiter = LoginRateLimiter()
     app.state.dashboard_service = DashboardService(app_service, aso_service)

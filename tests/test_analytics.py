@@ -147,3 +147,69 @@ async def test_trinkow_users_list_and_password_auth(tmp_path):
     assert "Kullanıcı silindi" in del_ok.json()["message"]
 
 
+def test_kocumbenim_analytics_requires_auth(tmp_path):
+    app = create_app(get_test_settings(tmp_path))
+    client = TestClient(app)
+    assert client.get("/v1/analytics/kocum-benim").status_code == 401
+    assert client.get("/v1/analytics/kocum-benim/users").status_code == 401
+
+
+def test_kocumbenim_analytics_overview_and_persistent_config(tmp_path):
+    settings = get_test_settings(tmp_path)
+    app = create_app(settings)
+    client = TestClient(app)
+
+    login_resp = client.post(
+        "/v1/auth/login",
+        json={"email": "admin@triworkster.com", "password": "test-password-12345"},
+    )
+    assert login_resp.status_code == 200
+
+    # Overview returns rich structured payload even before keys are configured
+    overview_resp = client.get("/v1/analytics/kocum-benim?time_range=7d")
+    assert overview_resp.status_code == 200
+    data = overview_resp.json()
+    assert data["timeRange"] == "7d"
+    assert "engagement" in data
+    assert "premium" in data
+    assert "activationFunnel" in data
+    assert "dailyTrend" in data
+    assert len(data["activationFunnel"]) == 5
+    assert len(data["premium"]["steps"]) == 3
+
+    # Save persistent PostHog + RevenueCat config
+    cfg_resp = client.post(
+        "/v1/analytics/kocum-benim/config",
+        json={
+            "posthogPersonalApiKey": "phx_test_kocumbenim_key",
+            "posthogProjectId": "999111",
+            "posthogHost": "https://eu.i.posthog.com",
+            "revenuecatSecretKey": "sk_test_rc_key",
+        },
+    )
+    assert cfg_resp.status_code == 200
+    cfg = cfg_resp.json()
+    assert cfg["posthogConfigured"] is True
+    assert cfg["posthogProjectId"] == "999111"
+    assert cfg["revenuecatConfigured"] is True
+
+    # Verify persistence across a fresh app instance pointing to the same SQLite DB
+    app2 = create_app(settings)
+    client2 = TestClient(app2)
+    client2.post(
+        "/v1/auth/login",
+        json={"email": "admin@triworkster.com", "password": "test-password-12345"},
+    )
+    cfg2 = client2.get("/v1/analytics/kocum-benim/config").json()
+    assert cfg2["posthogConfigured"] is True
+    assert cfg2["posthogProjectId"] == "999111"
+    assert cfg2["revenuecatConfigured"] is True
+
+    # Users endpoint works cleanly when MongoDB is not configured
+    users_resp = client.get("/v1/analytics/kocum-benim/users")
+    assert users_resp.status_code == 200
+    users_data = users_resp.json()
+    assert users_data["mongodbConnected"] is False
+    assert users_data["items"] == []
+
+
