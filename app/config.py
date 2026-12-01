@@ -27,6 +27,12 @@ class Settings(BaseModel):
     posthog_personal_api_key: str = ""
     trinkow_api_base_url: HttpUrl = HttpUrl("https://trinkow-backend.triworkster.com")
     trinkow_admin_token: str = ""
+    kocumbenim_posthog_host: HttpUrl = HttpUrl("https://eu.i.posthog.com")
+    kocumbenim_posthog_project_id: str = ""
+    kocumbenim_posthog_personal_api_key: str = ""
+    kocumbenim_mongodb_uri: str = ""
+    kocumbenim_mongodb_db: str = "kocum_benim"
+    kocumbenim_revenuecat_secret_key: str = ""
 
     @field_validator("node_env")
     @classmethod
@@ -77,6 +83,27 @@ def read_settings(env: Mapping[str, str] | None = None) -> Settings:
             "TRINKOW_API_BASE_URL", "https://trinkow-backend.triworkster.com"
         ),
         "trinkow_admin_token": source.get("TRINKOW_ADMIN_TOKEN", ""),
+        "kocumbenim_posthog_host": source.get(
+            "KOCUMBENIM_POSTHOG_HOST",
+            source.get("KOCUM_BENIM_POSTHOG_HOST", source.get("POSTHOG_HOST", "https://eu.i.posthog.com")),
+        ),
+        "kocumbenim_posthog_project_id": source.get(
+            "KOCUMBENIM_POSTHOG_PROJECT_ID", source.get("KOCUM_BENIM_POSTHOG_PROJECT_ID", "")
+        ),
+        "kocumbenim_posthog_personal_api_key": source.get(
+            "KOCUMBENIM_POSTHOG_PERSONAL_API_KEY",
+            source.get("KOCUM_BENIM_POSTHOG_PERSONAL_API_KEY", source.get("POSTHOG_PERSONAL_API_KEY", "")),
+        ),
+        "kocumbenim_mongodb_uri": source.get(
+            "KOCUMBENIM_MONGODB_URI", source.get("KOCUM_BENIM_MONGODB_URI", "")
+        ),
+        "kocumbenim_mongodb_db": source.get(
+            "KOCUMBENIM_MONGODB_DB", source.get("KOCUM_BENIM_MONGODB_DB", "kocum_benim")
+        ),
+        "kocumbenim_revenuecat_secret_key": source.get(
+            "KOCUMBENIM_REVENUECAT_SECRET_KEY",
+            source.get("KOCUM_BENIM_REVENUECAT_API_KEY", ""),
+        ),
     }
     return Settings.model_validate(values)
 
