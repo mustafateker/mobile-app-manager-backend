@@ -27,6 +27,37 @@ async def get_trinkow_analytics(
     return await service.get_overview(time_range=time_range)
 
 
+@router.get("/trinkow/export")
+async def export_trinkow_analytics_json(
+    request: Request,
+    time_range: str = Query(default="7d", pattern="^(24h|7d|14d|30d|90d|custom)$"),
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    include_summary: bool = Query(default=True),
+    include_paywall: bool = Query(default=True),
+    include_screens_and_events: bool = Query(default=True),
+    include_event_stream: bool = Query(default=True),
+    include_users_summary: bool = Query(default=True),
+    event_filter: str = Query(default="all", pattern="^(all|paywall|errors|core)$"),
+    event_limit: int = Query(default=300, ge=10, le=1000),
+) -> dict[str, object]:
+    service = request.app.state.analytics_service
+    admin_service = request.app.state.trinkow_admin_service
+    return await service.export_ai_json(
+        time_range=time_range,
+        start_date=start_date,
+        end_date=end_date,
+        include_summary=include_summary,
+        include_paywall=include_paywall,
+        include_screens_and_events=include_screens_and_events,
+        include_event_stream=include_event_stream,
+        include_users_summary=include_users_summary,
+        event_filter=event_filter,
+        event_limit=event_limit,
+        trinkow_admin_service=admin_service,
+    )
+
+
 @router.get("/config", response_model=PostHogConfigDto)
 async def get_analytics_config(request: Request) -> PostHogConfigDto:
     service = request.app.state.analytics_service
@@ -126,3 +157,32 @@ async def get_kocum_benim_users(
 ) -> KocumBenimUsersListDto:
     service = request.app.state.kocum_benim_analytics_service
     return await service.list_users(search=q, filter_type=filter, page=page, limit=limit)
+
+
+@router.get("/kocum-benim/export")
+async def export_kocum_benim_analytics_json(
+    request: Request,
+    time_range: str = Query(default="7d", pattern="^(24h|7d|14d|30d|90d|custom)$"),
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    include_summary: bool = Query(default=True),
+    include_premium: bool = Query(default=True),
+    include_screens_and_events: bool = Query(default=True),
+    include_event_stream: bool = Query(default=True),
+    include_users_summary: bool = Query(default=False),
+    event_filter: str = Query(default="all", pattern="^(all|paywall|errors|core)$"),
+    event_limit: int = Query(default=300, ge=10, le=1000),
+) -> dict[str, object]:
+    service = request.app.state.kocum_benim_analytics_service
+    return await service.export_ai_json(
+        time_range=time_range,
+        start_date=start_date,
+        end_date=end_date,
+        include_summary=include_summary,
+        include_premium=include_premium,
+        include_screens_and_events=include_screens_and_events,
+        include_event_stream=include_event_stream,
+        include_users_summary=include_users_summary,
+        event_filter=event_filter,
+        event_limit=event_limit,
+    )

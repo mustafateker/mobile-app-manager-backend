@@ -73,16 +73,33 @@ class UpdatePostHogConfigDto(BaseModel):
     project_id: Optional[str] = None
 
 
+class TrinkowDailyPointDto(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+    date: str
+    events: int
+    active_users: int
+
+
 class AnalyticsOverviewDto(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
     config: PostHogConfigDto
     total_events: int
     active_users: int
+    dau: int = 0
+    wau: int = 0
+    mau: int = 0
+    stickiness_pct: float = 0.0
     top_screen: str
     screens: List[ScreenViewDto]
     paywall: PaywallAnalysisDto
     recent_events: List[LiveEventDto]
+    top_events: List["KocumBenimEventStatDto"] = Field(default_factory=list)
+    daily_trend: List[TrinkowDailyPointDto] = Field(default_factory=list)
+    os_breakdown: List["KocumBenimPlatformStatDto"] = Field(default_factory=list)
+    city_breakdown: List["KocumBenimPlatformStatDto"] = Field(default_factory=list)
+    app_versions: List["KocumBenimPlatformStatDto"] = Field(default_factory=list)
     behavior_summary: str
     time_range: str
 
@@ -356,3 +373,6 @@ class KocumBenimUsersListDto(BaseModel):
     total_pages: int
     mongodb_connected: bool
     revenuecat_connected: bool
+
+
+AnalyticsOverviewDto.model_rebuild()

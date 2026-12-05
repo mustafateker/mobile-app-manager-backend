@@ -165,7 +165,7 @@ def _diagnose_mongo_error(exc: Exception, db_name: str) -> tuple[str, str]:
     if "dnspython" in low or "dns" in low or "nxdomain" in low or "configurationerror" in low or "invalid uri" in low:
         return (
             f"MongoDB URI / DNS çözümleme hatası: {short_raw}",
-            "URI'nin 'mongodb+srv://kullanici:sifre@cluster.mongodb.net/...' formatında ve cluster adresinin doğru olduğunu kontrol edin.",
+            "URI'nin 'mongodb+srv://...' formatında ve cluster adresinin doğru olduğunu kontrol edin.",
         )
     return (
         f"MongoDB bağlantı hatası ({type(exc).__name__}): {short_raw}",
@@ -1717,3 +1717,208 @@ class KocumBenimAnalyticsService:
             mongodb_connected=True,
             revenuecat_connected=rc_ok,
         )
+
+    async def export_ai_json(
+        self,
+        *,
+        time_range: str = "7d",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        include_summary: bool = True,
+        include_premium: bool = True,
+        include_screens_and_events: bool = True,
+        include_event_stream: bool = True,
+        include_users_summary: bool = False,
+        event_filter: str = "all",
+        event_limit: int = 300,
+    ) -> dict[str, Any]:
+        from app.modules.analytics.service import _resolve_time_window
+
+        where_sql, days, start_iso, end_iso = _resolve_time_window(time_range, start_date, end_date)
+        safe_limit = min(max(int(event_limit), 10), 1000)
+
+        overview_range = "24h" if days <= 1 else ("30d" if days >= 30 else "7d")
+        overview = await self.get_overview(time_range=overview_range)
+
+        event_stream: List[dict[str, Any]] = []
+        paywall_error_breakdown: List[dict[str, Any]] = []
+
+        if self.posthog_configured and (include_event_stream or include_premium):
+            headers = {"Authorization": f"Bearer {self.posthog_personal_api_key}"}
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                tasks = []
+                if include_event_stream:
+                    extra_filter = ""
+                    if event_filter == "paywall":
+                        extra_filter = (
+                            " AND event IN ('paywall_opened', 'paywall_purchased', 'paywall_restored', "
+                            "'paywall_dismissed', 'paywall_error', 'purchases_restored')"
+                        )
+                    elif event_filter == "errors":
+                        extra_filter = " AND (event LIKE '%error%' OR event LIKE '%fail%' OR event = 'paywall_error')"
+                    elif event_filter == "core":
+                        extra_filter = " AND event NOT LIKE '$%' AND event NOT LIKE 'Application %'"
+
+                    stream_sql = f"""
+                    SELECT
+                        timestamp,
+                        event,
+                        distinct_id,
+                        coalesce(nullIf(properties.$screen_name, ''), nullIf(properties.screen_name, '')) as screen,
+                        properties.$os as os,
+                        properties.$app_version as app_version,
+                        coalesce(nullIf(properties.$geoip_city_name, ''), nullIf(properties.$city, '')) as city,
+                        coalesce(nullIf(properties.$device_type, ''), nullIf(properties.$device_name, '')) as device,
+                        toString(properties.is_pro) as is_pro
+                    FROM events
+                    WHERE {where_sql}{extra_filter}
+                    ORDER BY timestamp DESC
+                    LIMIT {safe_limit}
+                    """
+                    tasks.append(("stream", self._query_hogql(client, headers, stream_sql)))
+
+                if include_premium:
+                    pw_err_sql = f"""
+                    SELECT
+                        coalesce(nullIf(properties.$os, ''), 'Bilinmiyor') as os_name,
+                        coalesce(nullIf(properties.$app_version, ''), 'Bilinmiyor') as ver,
+                        toDate(timestamp) as day,
+                        count() as cnt,
+                        count(DISTINCT distinct_id) as users
+                    FROM events
+                    WHERE event = 'paywall_error' AND {where_sql}
+                    GROUP BY os_name, ver, day
+                    ORDER BY day DESC, cnt DESC
+                    LIMIT 50
+                    """
+                    tasks.append(("pw_err", self._query_hogql(client, headers, pw_err_sql)))
+
+                results = await asyncio.gather(*(t[1] for t in tasks))
+                for (kind, _), (ok, rows, _, _) in zip(tasks, results):
+                    if not ok:
+                        continue
+                    if kind == "stream":
+                        for row in rows:
+                            if not row or len(row) < 3:
+                                continue
+                            ev_name = str(row[1] or "")
+                            item: dict[str, Any] = {
+                                "timestamp": _to_iso(row[0]) or str(row[0]),
+                                "event": ev_name,
+                                "label": KB_EVENT_LABELS.get(ev_name, ev_name),
+                                "distinctId": str(row[2] or ""),
+                            }
+                            if len(row) > 3 and row[3]:
+                                item["screen"] = str(row[3])
+                            if len(row) > 4 and row[4]:
+                                item["os"] = str(row[4])
+                            if len(row) > 5 and row[5]:
+                                item["appVersion"] = str(row[5])
+                            if len(row) > 6 and row[6]:
+                                item["city"] = str(row[6])
+                            if len(row) > 7 and row[7]:
+                                item["device"] = str(row[7])
+                            if len(row) > 8 and row[8] not in ("", "None", "null"):
+                                item["isPro"] = str(row[8]).lower() == "true"
+                            event_stream.append(item)
+                    elif kind == "pw_err":
+                        for row in rows:
+                            if row and len(row) >= 5:
+                                paywall_error_breakdown.append(
+                                    {
+                                        "os": str(row[0]),
+                                        "appVersion": str(row[1]),
+                                        "date": str(row[2])[:10],
+                                        "count": int(row[3] or 0),
+                                        "uniqueUsers": int(row[4] or 0),
+                                    }
+                                )
+
+        payload: dict[str, Any] = {
+            "meta": {
+                "app": "Kocum Benim",
+                "exportedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "filter": {
+                    "timeRange": time_range,
+                    "days": days,
+                    "startDate": start_iso,
+                    "endDate": end_iso,
+                    "eventFilter": event_filter,
+                    "eventLimit": safe_limit,
+                },
+                "sources": {
+                    "mongodbConnected": overview.config.mongodb_connected,
+                    "posthogConnected": overview.config.posthog_connected,
+                    "revenuecatConnected": overview.config.revenuecat_connected,
+                },
+                "aiContext": "Koçum Benim YKS/LGS öğrenci koçluk, Pomodoro odak takibi ve soru çözüm mobil uygulaması analitik verisi.",
+            }
+        }
+
+        if include_summary:
+            payload["summary"] = {
+                "behaviorSummary": overview.behavior_summary,
+                "engagement": overview.engagement.model_dump(by_alias=True),
+                "activationFunnel": [s.model_dump(by_alias=True) for s in overview.activation_funnel],
+                "gradeDistribution": [g.model_dump(by_alias=True) for g in overview.grade_distribution],
+            }
+
+        if include_premium:
+            payload["premiumAndPaywall"] = overview.premium.model_dump(by_alias=True)
+            payload["paywallErrorBreakdown"] = paywall_error_breakdown
+
+        if include_screens_and_events:
+            payload["posthogOverview"] = {
+                "totalEvents": overview.posthog_total_events,
+                "activeUsers": overview.posthog_active_users,
+                "topScreen": overview.posthog_top_screen,
+            }
+            payload["screens"] = [s.model_dump(by_alias=True) for s in overview.screens]
+            payload["topEvents"] = [e.model_dump(by_alias=True) for e in overview.top_events]
+            payload["dailyTrend"] = [d.model_dump(by_alias=True) for d in overview.daily_trend]
+            payload["platformBreakdown"] = {
+                "os": [x.model_dump(by_alias=True) for x in overview.os_breakdown],
+                "city": [x.model_dump(by_alias=True) for x in overview.city_breakdown],
+                "appVersions": [x.model_dump(by_alias=True) for x in overview.app_versions],
+            }
+
+        if include_users_summary:
+            users_list = await self.list_users(page=1, limit=50)
+            payload["usersSummary"] = {
+                "mongodbConnected": users_list.mongodb_connected,
+                "revenuecatConnected": users_list.revenuecat_connected,
+                "totalUsers": users_list.total_users,
+                "totalStudents": users_list.total_students,
+                "totalTeachers": users_list.total_teachers,
+                "todayUsers": users_list.today_users,
+                "active7dUsers": users_list.active_7d_users,
+                "premiumUsers": users_list.premium_users,
+                "onboardingDoneUsers": users_list.onboarding_done_users,
+                "recentUsersAnonymized": [
+                    {
+                        "id": u.id,
+                        "role": u.role,
+                        "grade": u.grade,
+                        "provider": u.provider,
+                        "createdAt": u.created_at,
+                        "lastActiveDate": u.last_active_date,
+                        "onboardingCompleted": u.onboarding_completed,
+                        "hasPushToken": u.has_push_token,
+                        "streak": u.streak,
+                        "xp": u.xp,
+                        "focusMinutes": u.focus_minutes,
+                        "tasksCompleted": u.tasks_completed,
+                        "questionsCount": u.questions_count,
+                        "premiumActive": u.premium.active,
+                        "premiumPlan": u.premium.plan,
+                        "premiumStore": u.premium.store,
+                    }
+                    for u in users_list.items
+                ],
+            }
+
+        if include_event_stream:
+            payload["eventStreamCount"] = len(event_stream)
+            payload["eventStream"] = event_stream
+
+        return payload
