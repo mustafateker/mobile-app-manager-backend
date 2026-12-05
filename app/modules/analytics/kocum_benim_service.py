@@ -142,6 +142,83 @@ def _teacher_subscription_state(
     return "expired", _to_iso(expires_dt), False
 
 
+def _diagnose_mongo_error(exc: Exception, db_name: str) -> tuple[str, str]:
+    raw = str(exc).strip()
+    low = raw.lower()
+    short_raw = raw[:220] + ("…" if len(raw) > 220 else "")
+    if "authentication failed" in low or "bad auth" in low or "auth failed" in low:
+        return (
+            f"MongoDB kimlik doğrulama hatası: {short_raw}",
+            "MongoDB Atlas kullanıcı adı ve şifresini kontrol edin. Şifrede @, :, / veya # gibi özel karakter varsa URL-encode edilmelidir.",
+        )
+    if (
+        "serverselectiontimeouterror" in low
+        or "timed out" in low
+        or "timeout" in low
+        or "no replica set members" in low
+        or "ssl handshake" in low
+    ):
+        return (
+            f"MongoDB sunucusuna ulaşılamadı (zaman aşımı): {short_raw}",
+            "MongoDB Atlas → Network Access bölümüne backend sunucusunun IP adresini (veya 0.0.0.0/0) eklediğinizden emin olun.",
+        )
+    if "dnspython" in low or "dns" in low or "nxdomain" in low or "configurationerror" in low or "invalid uri" in low:
+        return (
+            f"MongoDB URI / DNS çözümleme hatası: {short_raw}",
+            "URI'nin 'mongodb+srv://kullanici:sifre@cluster.mongodb.net/...' formatında ve cluster adresinin doğru olduğunu kontrol edin.",
+        )
+    return (
+        f"MongoDB bağlantı hatası ({type(exc).__name__}): {short_raw}",
+        f"URI, '{db_name}' veritabanı adı ve MongoDB Atlas ağ erişim izinlerini kontrol edin.",
+    )
+
+
+def _diagnose_posthog_http(status_code: int, body_text: str, host: str, project_id: str) -> tuple[str, str]:
+    snippet = (body_text or "").strip().replace("\n", " ")[:180]
+    if status_code == 401:
+        return (
+            f"PostHog kimlik doğrulama hatası (HTTP 401): {snippet or 'Unauthorized'}",
+            "Personal API Key'in 'phx_' ile başladığını, geçerli olduğunu ve iptal edilmediğini kontrol edin.",
+        )
+    if status_code == 403:
+        return (
+            f"PostHog yetki hatası (HTTP 403): {snippet or 'Forbidden'}",
+            "PostHog Personal API Key oluştururken 'Query: Read' (ve tercihen 'Event: Read') yetkisini verdiğinizden emin olun.",
+        )
+    if status_code == 404:
+        return (
+            f"PostHog proje veya endpoint bulunamadı (HTTP 404): Project ID={project_id}",
+            f"Project ID ({project_id}) ve PostHog Host ({host}) değerlerini kontrol edin (AB bölgesi için https://eu.i.posthog.com veya https://eu.posthog.com).",
+        )
+    if status_code == 429:
+        return (
+            "PostHog istek limiti aşıldı (HTTP 429).",
+            "Birkaç saniye bekleyip Yenile butonuna basın.",
+        )
+    return (
+        f"PostHog API hatası (HTTP {status_code}): {snippet or 'Bilinmeyen hata'}",
+        "PostHog Host, Project ID ve Personal API Key bilgilerini kontrol edin.",
+    )
+
+
+def _diagnose_revenuecat_http(status_code: int, body_text: str) -> tuple[str, str]:
+    snippet = (body_text or "").strip().replace("\n", " ")[:180]
+    if status_code in (401, 403):
+        return (
+            f"RevenueCat API anahtarı reddedildi (HTTP {status_code}): {snippet or 'Unauthorized'}",
+            "RevenueCat Dashboard → Project Settings → API Keys → Secret API Keys bölümünden mutlaka 'v1' (sk_...) anahtarı oluşturun. v2 anahtarları ve public (appl_/goog_) anahtarları bu endpoint'te çalışmaz.",
+        )
+    if status_code == 429:
+        return (
+            "RevenueCat API istek limiti aşıldı (HTTP 429).",
+            "Birkaç saniye bekleyip tekrar deneyin.",
+        )
+    return (
+        f"RevenueCat API hatası (HTTP {status_code}): {snippet or 'Bilinmeyen hata'}",
+        "RevenueCat Secret API Key (v1, sk_...) değerini kontrol edin.",
+    )
+
+
 class KocumBenimAnalyticsService:
     def __init__(
         self,
@@ -240,18 +317,154 @@ class KocumBenimAnalyticsService:
         posthog_connected: bool = False,
         mongodb_connected: bool = False,
         revenuecat_connected: bool = False,
+        posthog_error: Optional[str] = None,
+        posthog_hint: Optional[str] = None,
+        mongodb_error: Optional[str] = None,
+        mongodb_hint: Optional[str] = None,
+        revenuecat_error: Optional[str] = None,
+        revenuecat_hint: Optional[str] = None,
     ) -> KocumBenimConfigDto:
+        if not self.posthog_configured and not posthog_error:
+            if self.posthog_personal_api_key and not self.posthog_personal_api_key.startswith("phx_"):
+                posthog_error = "Geçersiz PostHog API Key formatı: Personal API Key 'phx_' ile başlamalı (Proje token'ı 'phc_' değil)."
+                posthog_hint = "PostHog → Settings → Personal API Keys bölümünden 'phx_' ile başlayan yeni bir anahtar oluşturun."
+            elif not self.posthog_project_id and self.posthog_personal_api_key:
+                posthog_error = "PostHog Project ID eksik."
+                posthog_hint = "PostHog URL'sindeki proje numarasını (/project/123456) Project ID alanına girin."
+            else:
+                posthog_hint = posthog_hint or "Bağlantı Ayarlarından PostHog Personal API Key (phx_...) ve Project ID ekleyin."
+
+        if not self.mongodb_configured and not mongodb_error:
+            mongodb_hint = mongodb_hint or "Bağlantı Ayarlarından MongoDB Atlas URI (mongodb+srv://...) ekleyin."
+
+        if not self.revenuecat_configured and not revenuecat_error:
+            revenuecat_hint = revenuecat_hint or "Bağlantı Ayarlarından RevenueCat Secret API Key (v1, sk_...) ekleyin."
+
         return KocumBenimConfigDto(
             posthog_configured=self.posthog_configured,
             posthog_connected=posthog_connected,
             posthog_project_id=self.posthog_project_id,
             posthog_host=self.posthog_host,
             has_posthog_api_key=bool(self.posthog_personal_api_key),
+            posthog_error=posthog_error,
+            posthog_hint=posthog_hint,
             mongodb_configured=self.mongodb_configured,
             mongodb_connected=mongodb_connected,
             mongodb_db=self.mongodb_db,
+            mongodb_error=mongodb_error,
+            mongodb_hint=mongodb_hint,
             revenuecat_configured=self.revenuecat_configured,
             revenuecat_connected=revenuecat_connected,
+            revenuecat_error=revenuecat_error,
+            revenuecat_hint=revenuecat_hint,
+        )
+
+    def _test_mongo_sync(self) -> tuple[bool, Optional[str], Optional[str]]:
+        if not self.mongodb_configured:
+            return False, None, "Bağlantı Ayarlarından MongoDB Atlas URI (mongodb+srv://...) ekleyin."
+        try:
+            db = self._get_mongo_db()
+            if db is None:
+                return False, "MongoDB istemcisi oluşturulamadı.", "MongoDB URI değerini kontrol edin."
+            db.command("ping")
+            user_count = db["users"].estimated_document_count()
+            if user_count == 0:
+                return (
+                    True,
+                    None,
+                    f"Bağlantı başarılı ancak '{self.mongodb_db}' veritabanındaki 'users' koleksiyonu boş. Veritabanı adını kontrol edin.",
+                )
+            return True, None, f"Canlı bağlantı doğrulandı ({user_count} kullanıcı kaydı)."
+        except Exception as exc:
+            err, hint = _diagnose_mongo_error(exc, self.mongodb_db)
+            return False, err, hint
+
+    async def _test_posthog(self) -> tuple[bool, Optional[str], Optional[str]]:
+        if not self.posthog_configured:
+            if self.posthog_personal_api_key and not self.posthog_personal_api_key.startswith("phx_"):
+                return (
+                    False,
+                    "Geçersiz PostHog API Key formatı: Personal API Key 'phx_' ile başlamalı ('phc_' değil).",
+                    "PostHog → Settings → Personal API Keys bölümünden 'phx_' anahtarı oluşturun.",
+                )
+            if self.posthog_personal_api_key and not self.posthog_project_id:
+                return False, "PostHog Project ID girilmemiş.", "PostHog proje numarasını Project ID alanına girin."
+            return False, None, "Bağlantı Ayarlarından PostHog Personal API Key (phx_...) ve Project ID ekleyin."
+
+        headers = {"Authorization": f"Bearer {self.posthog_personal_api_key}"}
+        try:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                resp = await client.post(
+                    f"{self.posthog_host}/api/projects/{self.posthog_project_id}/query/",
+                    headers=headers,
+                    json={"query": {"kind": "HogQLQuery", "query": "SELECT count() FROM events WHERE timestamp > now() - interval 1 day"}},
+                )
+                if resp.status_code == 200:
+                    rows = resp.json().get("results", []) or []
+                    cnt = int(rows[0][0]) if rows and rows[0] else 0
+                    return True, None, f"PostHog canlı (son 24 saatte {cnt} olay)."
+                err, hint = _diagnose_posthog_http(
+                    resp.status_code, resp.text, self.posthog_host, self.posthog_project_id
+                )
+                return False, err, hint
+        except Exception as exc:
+            return (
+                False,
+                f"PostHog bağlantı hatası: {str(exc)[:180]}",
+                f"PostHog Host ({self.posthog_host}) erişimini kontrol edin.",
+            )
+
+    async def _test_revenuecat(self, *, mongo_connected: bool = False) -> tuple[bool, Optional[str], Optional[str]]:
+        if not self.revenuecat_configured:
+            return False, None, "Bağlantı Ayarlarından RevenueCat Secret API Key (v1, sk_...) ekleyin."
+        if not self.revenuecat_secret_key.startswith("sk_"):
+            return (
+                False,
+                "Geçersiz RevenueCat anahtar formatı: Secret API Key 'sk_' ile başlamalı (appl_/goog_ public anahtarı kullanılamaz).",
+                "RevenueCat Dashboard → Project Settings → API Keys → Secret API Keys → + New → Version: v1 seçin.",
+            )
+        try:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+                resp = await client.get(
+                    "https://api.revenuecat.com/v1/subscribers/__mam_healthcheck__",
+                    headers={
+                        "Authorization": f"Bearer {self.revenuecat_secret_key}",
+                        "Accept": "application/json",
+                    },
+                )
+                if resp.status_code == 200:
+                    if not mongo_connected:
+                        return (
+                            True,
+                            None,
+                            "RevenueCat API v1 anahtarı geçerli! Öğrenci bazlı MRR ve abonelik eşleştirmesi için MongoDB bağlantısını da yapın.",
+                        )
+                    return True, None, "RevenueCat API v1 bağlantısı canlı."
+                err, hint = _diagnose_revenuecat_http(resp.status_code, resp.text)
+                return False, err, hint
+        except Exception as exc:
+            return (
+                False,
+                f"RevenueCat bağlantı hatası: {str(exc)[:180]}",
+                "Sunucunun api.revenuecat.com adresine erişebildiğini kontrol edin.",
+            )
+
+    async def test_connections(self) -> KocumBenimConfigDto:
+        (mongo_ok, mongo_err, mongo_hint), (ph_ok, ph_err, ph_hint) = await asyncio.gather(
+            asyncio.to_thread(self._test_mongo_sync),
+            self._test_posthog(),
+        )
+        rc_ok, rc_err, rc_hint = await self._test_revenuecat(mongo_connected=mongo_ok)
+        return self.config_status(
+            posthog_connected=ph_ok,
+            mongodb_connected=mongo_ok,
+            revenuecat_connected=rc_ok,
+            posthog_error=ph_err,
+            posthog_hint=ph_hint,
+            mongodb_error=mongo_err,
+            mongodb_hint=mongo_hint,
+            revenuecat_error=rc_err,
+            revenuecat_hint=rc_hint,
         )
 
     def _load_mongo_snapshot_sync(self, days: int) -> dict[str, Any]:
@@ -306,7 +519,8 @@ class KocumBenimAnalyticsService:
             }
         except Exception as exc:
             logger.warning("KocumBenim MongoDB connection/read error: %s", exc)
-            return {"connected": False}
+            err, hint = _diagnose_mongo_error(exc, self.mongodb_db)
+            return {"connected": False, "error": err, "hint": hint}
 
         students = [u for u in users if u.get("role") == "student"]
         teachers = [u for u in users if u.get("role") == "teacher"]
@@ -595,8 +809,14 @@ class KocumBenimAnalyticsService:
             auth_providers=auth_providers,
         )
 
+        mongo_hint = None
+        if len(users) == 0:
+            mongo_hint = f"Bağlantı başarılı ancak '{self.mongodb_db}' veritabanındaki 'users' koleksiyonu boş. Veritabanı adını kontrol edin."
+
         return {
             "connected": True,
+            "error": None,
+            "hint": mongo_hint,
             "now_utc": now_utc,
             "today_tr_str": today_tr_str,
             "d7_str": d7_str,
@@ -625,11 +845,11 @@ class KocumBenimAnalyticsService:
 
     async def _fetch_revenuecat_subscriber(
         self, client: httpx.AsyncClient, app_user_id: str
-    ) -> Optional[dict[str, Any]]:
+    ) -> tuple[Optional[dict[str, Any]], Optional[int], Optional[str]]:
         now = time.monotonic()
         cached = self._rc_cache.get(app_user_id)
         if cached and now - cached[0] < self._rc_cache_ttl:
-            return cached[1]
+            return cached[1], 200, None
 
         try:
             resp = await client.get(
@@ -640,23 +860,38 @@ class KocumBenimAnalyticsService:
                 },
             )
             if resp.status_code != 200:
-                return None
+                return None, resp.status_code, resp.text
             data = resp.json().get("subscriber") or {}
             self._rc_cache[app_user_id] = (now, data)
-            return data
-        except Exception:
-            return None
+            return data, 200, None
+        except Exception as exc:
+            return None, None, str(exc)
 
     async def _fetch_revenuecat_for_students(
         self, student_ids: List[int]
-    ) -> tuple[bool, dict[int, KocumBenimUserPremiumDto], dict[str, Any]]:
-        if not self.revenuecat_configured or not student_ids:
-            return False, {}, {}
+    ) -> tuple[bool, dict[int, KocumBenimUserPremiumDto], dict[str, Any], Optional[str], Optional[str]]:
+        if not self.revenuecat_configured:
+            return False, {}, {}, None, "Bağlantı Ayarlarından RevenueCat Secret API Key (v1, sk_...) ekleyin."
+
+        if not self.revenuecat_secret_key.startswith("sk_"):
+            return (
+                False,
+                {},
+                {},
+                "Geçersiz RevenueCat anahtar formatı: Secret API Key 'sk_' ile başlamalı (appl_/goog_ public anahtarı kullanılamaz).",
+                "RevenueCat Dashboard → Project Settings → API Keys → Secret API Keys → + New → Version: v1 seçin.",
+            )
+
+        if not student_ids:
+            rc_ok, rc_err, rc_hint = await self._test_revenuecat(mongo_connected=False)
+            return rc_ok, {}, {}, rc_err, rc_hint
 
         now_utc = datetime.now(timezone.utc)
         sem = asyncio.Semaphore(10)
         results: dict[int, KocumBenimUserPremiumDto] = {}
         any_ok = False
+        first_err_status: Optional[int] = None
+        first_err_body: Optional[str] = None
 
         summary = {
             "active": 0,
@@ -669,12 +904,15 @@ class KocumBenimAnalyticsService:
             "sandbox": 0,
         }
 
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
             async def check_one(uid: int) -> None:
-                nonlocal any_ok
+                nonlocal any_ok, first_err_status, first_err_body
                 async with sem:
-                    sub = await self._fetch_revenuecat_subscriber(client, str(uid))
+                    sub, status_code, err_text = await self._fetch_revenuecat_subscriber(client, str(uid))
                     if sub is None:
+                        if first_err_status is None and first_err_body is None:
+                            first_err_status = status_code
+                            first_err_body = err_text
                         return
                     any_ok = True
                     entitlements = sub.get("entitlements") or {}
@@ -721,11 +959,20 @@ class KocumBenimAnalyticsService:
 
             await asyncio.gather(*(check_one(uid) for uid in student_ids[:150]))
 
-        return any_ok, results, summary
+        rc_err: Optional[str] = None
+        rc_hint: Optional[str] = None
+        if not any_ok:
+            if first_err_status is not None:
+                rc_err, rc_hint = _diagnose_revenuecat_http(first_err_status, first_err_body or "")
+            else:
+                rc_err = f"RevenueCat bağlantı hatası: {(first_err_body or 'Yanıt alınamadı')[:180]}"
+                rc_hint = "Sunucunun api.revenuecat.com adresine erişebildiğini kontrol edin."
+
+        return any_ok, results, summary, rc_err, rc_hint
 
     async def _query_hogql(
         self, client: httpx.AsyncClient, headers: dict[str, str], query: str
-    ) -> tuple[bool, List[List[Any]]]:
+    ) -> tuple[bool, List[List[Any]], Optional[int], Optional[str]]:
         try:
             resp = await client.post(
                 f"{self.posthog_host}/api/projects/{self.posthog_project_id}/query/",
@@ -733,16 +980,24 @@ class KocumBenimAnalyticsService:
                 json={"query": {"kind": "HogQLQuery", "query": query}},
             )
             if resp.status_code == 200:
-                return True, resp.json().get("results", []) or []
+                return True, resp.json().get("results", []) or [], 200, None
             logger.warning("KocumBenim PostHog query failed (%d): %s", resp.status_code, resp.text[:250])
-            return False, []
+            return False, [], resp.status_code, resp.text
         except Exception as exc:
             logger.warning("KocumBenim PostHog query error: %s", exc)
-            return False, []
+            return False, [], None, str(exc)
 
     async def _fetch_posthog_analytics(self, days: int) -> dict[str, Any]:
         if not self.posthog_configured:
-            return {"connected": False}
+            err = None
+            hint = "Bağlantı Ayarlarından PostHog Personal API Key (phx_...) ve Project ID ekleyin."
+            if self.posthog_personal_api_key and not self.posthog_personal_api_key.startswith("phx_"):
+                err = "Geçersiz PostHog API Key formatı: Personal API Key 'phx_' ile başlamalı ('phc_' değil)."
+                hint = "PostHog → Settings → Personal API Keys bölümünden 'phx_' anahtarı oluşturun."
+            elif self.posthog_personal_api_key and not self.posthog_project_id:
+                err = "PostHog Project ID girilmemiş."
+                hint = "PostHog proje numarasını Project ID alanına girin."
+            return {"connected": False, "error": err, "hint": hint}
 
         headers = {"Authorization": f"Bearer {self.posthog_personal_api_key}"}
 
@@ -781,6 +1036,16 @@ class KocumBenimAnalyticsService:
         ORDER BY day ASC
         """
 
+        active_counts_sql = f"""
+        SELECT
+            count(DISTINCT if(timestamp > now() - interval 1 day, distinct_id, NULL)) as dau,
+            count(DISTINCT if(timestamp > now() - interval 7 day, distinct_id, NULL)) as wau,
+            count(DISTINCT if(timestamp > now() - interval 30 day, distinct_id, NULL)) as mau,
+            count(DISTINCT if(timestamp > now() - interval {days} day, distinct_id, NULL)) as period_users
+        FROM events
+        WHERE timestamp > now() - interval 30 day
+        """
+
         os_sql = f"""
         SELECT
             coalesce(nullIf(properties.$os, ''), 'Bilinmiyor') as os_name,
@@ -815,61 +1080,97 @@ class KocumBenimAnalyticsService:
         """
 
         pro_persons_sql = """
-        SELECT
-            distinct_id
-        FROM person_distinct_ids
-        INNER JOIN persons ON persons.id = person_distinct_ids.person_id
-        WHERE lower(coalesce(JSONExtractString(persons.properties, 'is_pro'), '')) = 'true'
-           OR JSONExtractBool(persons.properties, 'is_pro') = true
+        SELECT DISTINCT distinct_id
+        FROM events
+        WHERE timestamp > now() - interval 90 day
+          AND (
+              lower(toString(person.properties.is_pro)) = 'true'
+              OR lower(toString(properties.is_pro)) = 'true'
+          )
         LIMIT 500
         """
 
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        recent_events_sql = """
+        SELECT
+            toString(uuid) as id,
+            event,
+            timestamp,
+            coalesce(nullIf(properties.$screen_name, ''), nullIf(properties.screen_name, '')) as screen_name,
+            coalesce(nullIf(properties.$geoip_city_name, ''), nullIf(properties.$city, '')) as city,
+            coalesce(nullIf(properties.$geoip_country_name, ''), nullIf(properties.$country_name, '')) as country,
+            properties.$os as os,
+            coalesce(nullIf(properties.$device_type, ''), nullIf(properties.$device_name, '')) as device_type
+        FROM events
+        WHERE timestamp > now() - interval 30 day
+        ORDER BY timestamp DESC
+        LIMIT 25
+        """
+
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             (
-                (ok_screens, screen_rows),
-                (ok_events, event_rows),
-                (ok_daily, daily_rows),
-                (ok_os, os_rows),
-                (ok_city, city_rows),
-                (ok_ver, ver_rows),
-                (_, pro_rows),
-                recent_resp,
+                (ok_screens, screen_rows, sc_status, sc_err),
+                (ok_events, event_rows, ev_status, ev_err),
+                (ok_daily, daily_rows, da_status, da_err),
+                (ok_active, active_rows, _, _),
+                (_, os_rows, _, _),
+                (_, city_rows, _, _),
+                (_, ver_rows, _, _),
+                (_, pro_rows, _, _),
+                (ok_recent, recent_rows, _, _),
             ) = await asyncio.gather(
                 self._query_hogql(client, headers, screens_sql),
                 self._query_hogql(client, headers, events_sql),
                 self._query_hogql(client, headers, daily_sql),
+                self._query_hogql(client, headers, active_counts_sql),
                 self._query_hogql(client, headers, os_sql),
                 self._query_hogql(client, headers, city_sql),
                 self._query_hogql(client, headers, version_sql),
                 self._query_hogql(client, headers, pro_persons_sql),
-                client.get(
-                    f"{self.posthog_host}/api/projects/{self.posthog_project_id}/events/?limit=25",
-                    headers=headers,
-                ),
+                self._query_hogql(client, headers, recent_events_sql),
             )
 
         if not (ok_screens or ok_events or ok_daily):
-            return {"connected": False}
+            err_status = sc_status or ev_status or da_status
+            err_body = sc_err or ev_err or da_err or ""
+            if err_status is not None:
+                ph_err, ph_hint = _diagnose_posthog_http(
+                    err_status, err_body, self.posthog_host, self.posthog_project_id
+                )
+            else:
+                ph_err = f"PostHog bağlantı hatası: {err_body[:180] or 'Yanıt alınamadı'}"
+                ph_hint = f"PostHog Host ({self.posthog_host}) erişimini kontrol edin."
+            return {"connected": False, "error": ph_err, "hint": ph_hint}
 
-        recent_raw = recent_resp.json().get("results", []) if recent_resp.status_code == 200 else []
-        pro_student_ids: set[int] = set()
+        pro_distinct_ids: set[str] = set()
         for row in pro_rows:
-            if row and row[0] is not None:
-                try:
-                    pro_student_ids.add(int(str(row[0])))
-                except ValueError:
-                    pass
+            if row and row[0] is not None and str(row[0]).strip():
+                pro_distinct_ids.add(str(row[0]).strip())
+
+        ph_dau = ph_wau = ph_mau = ph_period_users = 0
+        if ok_active and active_rows and len(active_rows[0]) >= 4:
+            ph_dau = int(active_rows[0][0] or 0)
+            ph_wau = int(active_rows[0][1] or 0)
+            ph_mau = int(active_rows[0][2] or 0)
+            ph_period_users = int(active_rows[0][3] or 0)
+
+        recent_hogql = recent_rows if ok_recent else []
 
         return {
             "connected": True,
+            "error": None,
+            "hint": None,
             "screen_rows": screen_rows,
             "event_rows": event_rows,
             "daily_rows": daily_rows,
             "os_rows": os_rows,
             "city_rows": city_rows,
             "ver_rows": ver_rows,
-            "pro_student_ids": pro_student_ids,
-            "recent_raw": recent_raw,
+            "pro_distinct_ids": pro_distinct_ids,
+            "ph_dau": ph_dau,
+            "ph_wau": ph_wau,
+            "ph_mau": ph_mau,
+            "ph_period_users": ph_period_users,
+            "recent_hogql": recent_hogql,
         }
 
     async def get_overview(self, time_range: str = "7d") -> KocumBenimAnalyticsOverviewDto:
@@ -883,13 +1184,18 @@ class KocumBenimAnalyticsService:
         ph_ok = bool(ph_data.get("connected"))
 
         student_ids = [int(s["id"]) for s in mongo_data.get("students", []) if s.get("id") is not None]
-        rc_ok, _, rc_summary = await self._fetch_revenuecat_for_students(student_ids)
+        rc_ok, _, rc_summary, rc_err, rc_hint = await self._fetch_revenuecat_for_students(student_ids)
+
+        ph_dau = int(ph_data.get("ph_dau") or 0) if ph_ok else 0
+        ph_wau = int(ph_data.get("ph_wau") or 0) if ph_ok else 0
+        ph_mau = int(ph_data.get("ph_mau") or 0) if ph_ok else 0
+        ph_stickiness = round((ph_dau / ph_mau) * 100, 1) if ph_mau else 0.0
 
         engagement: KocumBenimEngagementDto = mongo_data.get("engagement") or KocumBenimEngagementDto(
-            dau=0,
-            wau=0,
-            mau=0,
-            stickiness_pct=0.0,
+            dau=ph_dau,
+            wau=ph_wau,
+            mau=ph_mau,
+            stickiness_pct=ph_stickiness,
             new_today=0,
             new_last_7d=0,
             new_last_30d=0,
@@ -980,6 +1286,9 @@ class KocumBenimAnalyticsService:
                         )
                     )
 
+            if int(ph_data.get("ph_period_users") or 0) > ph_active_users:
+                ph_active_users = int(ph_data.get("ph_period_users") or 0)
+
             for r in ph_data.get("daily_rows", []):
                 if r and len(r) >= 3:
                     day_key = str(r[0])[:10]
@@ -1006,20 +1315,23 @@ class KocumBenimAnalyticsService:
             city_breakdown = _build_breakdown(ph_data.get("city_rows", []))
             app_versions = _build_breakdown(ph_data.get("ver_rows", []))
 
-            for ev in ph_data.get("recent_raw", [])[:25]:
-                ev_name = str(ev.get("event") or "bilinmeyen")
-                props = ev.get("properties") or {}
+            for idx, row in enumerate(ph_data.get("recent_hogql", [])[:25]):
+                if not row or len(row) < 3:
+                    continue
+                ev_id = str(row[0] or f"ev-{idx}")
+                ev_name = str(row[1] or "bilinmeyen")
+                ev_ts = _to_iso(row[2]) or datetime.now(timezone.utc).isoformat()
                 recent_events.append(
                     LiveEventDto(
-                        id=str(ev.get("id") or ""),
+                        id=ev_id,
                         event=ev_name,
                         event_display=KB_EVENT_LABELS.get(ev_name, ev_name),
-                        timestamp=str(ev.get("timestamp") or datetime.now(timezone.utc).isoformat()),
-                        screen_name=props.get("$screen_name") or props.get("screen_name"),
-                        city=props.get("$geoip_city_name") or props.get("$city"),
-                        country=props.get("$geoip_country_name") or props.get("$country_name"),
-                        os=props.get("$os"),
-                        device_type=props.get("$device_type") or props.get("$device_name"),
+                        timestamp=ev_ts,
+                        screen_name=str(row[3]) if len(row) > 3 and row[3] else None,
+                        city=str(row[4]) if len(row) > 4 and row[4] else None,
+                        country=str(row[5]) if len(row) > 5 and row[5] else None,
+                        os=str(row[6]) if len(row) > 6 and row[6] else None,
+                        device_type=str(row[7]) if len(row) > 7 and row[7] else None,
                     )
                 )
 
@@ -1080,8 +1392,8 @@ class KocumBenimAnalyticsService:
             ),
         ]
 
-        ph_pro_ids: set[int] = ph_data.get("pro_student_ids", set()) if ph_ok else set()
-        if rc_ok:
+        ph_pro_ids: set[str] = ph_data.get("pro_distinct_ids", set()) if ph_ok else set()
+        if rc_ok and bool(student_ids):
             pro_active = rc_summary.get("active", 0)
             pro_monthly = rc_summary.get("monthly", 0)
             pro_yearly = rc_summary.get("yearly", 0)
@@ -1209,6 +1521,12 @@ class KocumBenimAnalyticsService:
                 posthog_connected=ph_ok,
                 mongodb_connected=mongo_ok,
                 revenuecat_connected=rc_ok,
+                posthog_error=ph_data.get("error"),
+                posthog_hint=ph_data.get("hint"),
+                mongodb_error=mongo_data.get("error"),
+                mongodb_hint=mongo_data.get("hint"),
+                revenuecat_error=rc_err,
+                revenuecat_hint=rc_hint,
             ),
             time_range=time_range,
             behavior_summary=" ".join(notes),
@@ -1264,7 +1582,7 @@ class KocumBenimAnalyticsService:
 
         all_users: List[dict[str, Any]] = mongo_data["users"]
         student_ids = [int(u["id"]) for u in all_users if u.get("role") == "student" and u.get("id") is not None]
-        rc_ok, rc_map, _ = await self._fetch_revenuecat_for_students(student_ids)
+        rc_ok, rc_map, _, _, _ = await self._fetch_revenuecat_for_students(student_ids)
 
         enriched: List[KocumBenimUserDto] = []
         for u in all_users:
