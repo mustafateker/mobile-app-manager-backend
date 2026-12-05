@@ -96,10 +96,21 @@ async def get_kocum_benim_config(request: Request) -> KocumBenimConfigDto:
 
 @router.post("/kocum-benim/config", response_model=KocumBenimConfigDto)
 async def update_kocum_benim_config(
-    payload: UpdateKocumBenimConfigDto, request: Request
+    payload: UpdateKocumBenimConfigDto,
+    request: Request,
+    verify: bool = Query(default=False),
 ) -> KocumBenimConfigDto:
     service = request.app.state.kocum_benim_analytics_service
-    return service.update_config(payload)
+    status = service.update_config(payload)
+    if verify:
+        return await service.test_connections()
+    return status
+
+
+@router.post("/kocum-benim/test", response_model=KocumBenimConfigDto)
+async def test_kocum_benim_connections(request: Request) -> KocumBenimConfigDto:
+    service = request.app.state.kocum_benim_analytics_service
+    return await service.test_connections()
 
 
 @router.get("/kocum-benim/users", response_model=KocumBenimUsersListDto)

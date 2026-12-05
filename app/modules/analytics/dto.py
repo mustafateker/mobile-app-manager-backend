@@ -138,11 +138,17 @@ class KocumBenimConfigDto(BaseModel):
     posthog_project_id: str
     posthog_host: str
     has_posthog_api_key: bool
+    posthog_error: Optional[str] = None
+    posthog_hint: Optional[str] = None
     mongodb_configured: bool
     mongodb_connected: bool
     mongodb_db: str
+    mongodb_error: Optional[str] = None
+    mongodb_hint: Optional[str] = None
     revenuecat_configured: bool
     revenuecat_connected: bool
+    revenuecat_error: Optional[str] = None
+    revenuecat_hint: Optional[str] = None
 
 
 class UpdateKocumBenimConfigDto(BaseModel):

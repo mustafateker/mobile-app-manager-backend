@@ -213,3 +213,41 @@ def test_kocumbenim_analytics_overview_and_persistent_config(tmp_path):
     assert users_data["items"] == []
 
 
+def test_kocumbenim_connection_diagnostics(tmp_path):
+    settings = get_test_settings(tmp_path)
+    app = create_app(settings)
+    client = TestClient(app)
+
+    login_resp = client.post(
+        "/v1/auth/login",
+        json={"email": "admin@triworkster.com", "password": "test-password-12345"},
+    )
+    assert login_resp.status_code == 200
+
+    # Wrong key prefixes (phc_ instead of phx_, appl_ instead of sk_) return clear diagnostic errors
+    res = client.post(
+        "/v1/analytics/kocum-benim/config?verify=true",
+        json={
+            "posthogPersonalApiKey": "phc_public_key_wrong",
+            "posthogProjectId": "12345",
+            "revenuecatSecretKey": "appl_public_key_wrong",
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["posthogConnected"] is False
+    assert data["posthogError"] is not None
+    assert "phx_" in data["posthogError"]
+    assert data["revenuecatConnected"] is False
+    assert data["revenuecatError"] is not None
+    assert "sk_" in data["revenuecatError"]
+    assert data["mongodbConnected"] is False
+    assert data["mongodbHint"] is not None
+
+    # Dedicated /test endpoint returns the same diagnostic payload
+    test_res = client.post("/v1/analytics/kocum-benim/test")
+    assert test_res.status_code == 200
+    assert test_res.json()["revenuecatError"] == data["revenuecatError"]
+
+
+
