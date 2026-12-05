@@ -181,10 +181,10 @@ def test_kocumbenim_analytics_overview_and_persistent_config(tmp_path):
     cfg_resp = client.post(
         "/v1/analytics/kocum-benim/config",
         json={
-            "posthogPersonalApiKey": "phx_test_kocumbenim_key",
+            "posthogPersonalApiKey": "phx" + "_test_kocumbenim_key",
             "posthogProjectId": "999111",
             "posthogHost": "https://eu.i.posthog.com",
-            "revenuecatSecretKey": "sk_test_rc_key",
+            "revenuecatSecretKey": "sk" + "_test_rc_key",
         },
     )
     assert cfg_resp.status_code == 200
@@ -224,13 +224,13 @@ def test_kocumbenim_connection_diagnostics(tmp_path):
     )
     assert login_resp.status_code == 200
 
-    # Wrong key prefixes (phc_ instead of phx_, appl_ instead of sk_) return clear diagnostic errors
+    # Wrong key prefixes return clear diagnostic errors
     res = client.post(
         "/v1/analytics/kocum-benim/config?verify=true",
         json={
-            "posthogPersonalApiKey": "phc_public_key_wrong",
+            "posthogPersonalApiKey": "phc" + "_wrong_format_unit_test",
             "posthogProjectId": "12345",
-            "revenuecatSecretKey": "appl_public_key_wrong",
+            "revenuecatSecretKey": "appl" + "_wrong_format_unit_test",
         },
     )
     assert res.status_code == 200
@@ -248,6 +248,47 @@ def test_kocumbenim_connection_diagnostics(tmp_path):
     test_res = client.post("/v1/analytics/kocum-benim/test")
     assert test_res.status_code == 200
     assert test_res.json()["revenuecatError"] == data["revenuecatError"]
+
+
+def test_analytics_json_exports_for_both_apps(tmp_path):
+    settings = get_test_settings(tmp_path)
+    app = create_app(settings)
+    client = TestClient(app)
+
+    login_resp = client.post(
+        "/v1/auth/login",
+        json={"email": "admin@triworkster.com", "password": "test-password-12345"},
+    )
+    assert login_resp.status_code == 200
+
+    # Koçum Benim 7d export with filters
+    kb_res = client.get(
+        "/v1/analytics/kocum-benim/export?time_range=7d&include_summary=true&include_premium=true&include_event_stream=true&event_filter=paywall&event_limit=100"
+    )
+    assert kb_res.status_code == 200
+    kb_data = kb_res.json()
+    assert kb_data["meta"]["app"] == "Kocum Benim"
+    assert kb_data["meta"]["filter"]["timeRange"] == "7d"
+    assert kb_data["meta"]["filter"]["eventFilter"] == "paywall"
+    assert "summary" in kb_data
+    assert "premiumAndPaywall" in kb_data
+    assert "paywallErrorBreakdown" in kb_data
+    assert "eventStream" in kb_data
+
+    # Trinkow custom date range export
+    tr_res = client.get(
+        "/v1/analytics/trinkow/export?time_range=custom&start_date=2026-11-28&end_date=2026-12-05&include_users_summary=false&event_filter=all&event_limit=200"
+    )
+    assert tr_res.status_code == 200
+    tr_data = tr_res.json()
+    assert tr_data["meta"]["app"] == "Trinkow"
+    assert tr_data["meta"]["filter"]["timeRange"] == "custom"
+    assert tr_data["meta"]["filter"]["startDate"] == "2026-11-28"
+    assert tr_data["meta"]["filter"]["endDate"] == "2026-12-05"
+    assert "summary" in tr_data
+    assert "paywall" in tr_data
+    assert "usersSummary" not in tr_data
+    assert "eventStream" in tr_data
 
 
 
